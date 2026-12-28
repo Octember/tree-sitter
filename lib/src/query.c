@@ -187,6 +187,9 @@ typedef struct {
  * - `start_depth` - The depth in the tree where the first step of the state's
  *    pattern was matched.
  * - `pattern_index` - The pattern that the state is matching.
+ * - `capture_count` - The number of captures recorded for this state in its
+ *    `CaptureListPool` entry (which may share an append-only prefix with
+ *    branched sibling states).
  * - `consumed_capture_count` - The number of captures from this match that
  *    have already been returned.
  * - `capture_list_id` - A numeric id that can be used to retrieve the state's
@@ -206,11 +209,12 @@ typedef struct {
 typedef struct {
   uint32_t id;
   uint32_t capture_list_id;
+  uint32_t capture_count;
+  uint32_t consumed_capture_count;
   uint32_t heap_insert_order;
   uint16_t start_depth;
   uint16_t step_index;
   uint16_t pattern_index;
-  uint16_t consumed_capture_count: 12;
   bool seeking_immediate_match: 1;
   bool has_in_progress_alternatives: 1;
   bool dead: 1;
@@ -221,23 +225,26 @@ typedef struct {
 typedef Array(QueryState) QueryStateList;
 typedef Array(TSQueryCapture) CaptureList;
 
+typedef struct {
+  CaptureList captures;
+  uint32_t ref_count;
+} CaptureListEntry;
+
 /*
- * CaptureListPool - A collection of *lists* of captures. Each query state needs
- * to maintain its own list of captures. To avoid repeated allocations, this struct
- * maintains a fixed set of capture lists, and keeps track of which ones are
- * currently in use by a query state.
+ * CaptureListPool - A reference-counted pool of append-only capture lists.
+ * Branched query states share a `CaptureListEntry` by prefix (`0..capture_count`);
+ * while `ref_count > 1`, `captures` only grows at its tail and never overwrites
+ * or truncates existing elements, so the state at `capture_count == captures.size`
+ * can extend in place without copying.
  */
 typedef struct {
-  Array(CaptureList) list;
+  Array(CaptureListEntry) list;
   CaptureList empty_list;
   // The maximum number of capture lists that we are allowed to allocate. We
   // never allow `list` to allocate more entries than this, dropping pending
   // matches if needed to stay under the limit.
   uint32_t max_capture_list_count;
-  // The ids of the capture lists allocated in `list` that are not currently in
-  // use. We reuse those existing-but-unused capture lists before trying to
-  // allocate any new ones. We use an invalid value (`UINT32_MAX`) for a capture
-  // list's length to indicate that it's not in use.
+  // The ids of the capture lists allocated in `list` whose `ref_count` is 0.
   Array(uint32_t) free_id_stack;
 } CaptureListPool;
 
@@ -456,15 +463,16 @@ static CaptureListPool capture_list_pool_new(void) {
 static void capture_list_pool_reset(CaptureListPool *self) {
   array_clear(&self->free_id_stack);
   for (uint32_t i = 0; i < self->list.size; i++) {
-    // This invalid size means that the list is not in use.
-    array_get(&self->list, i)->size = UINT32_MAX;
+    CaptureListEntry *entry = array_get(&self->list, i);
+    array_clear(&entry->captures);
+    entry->ref_count = 0;
     array_push(&self->free_id_stack, i);
   }
 }
 
 static void capture_list_pool_delete(CaptureListPool *self) {
   for (uint32_t i = 0; i < self->list.size; i++) {
-    array_delete(array_get(&self->list, i));
+    array_delete(&array_get(&self->list, i)->captures);
   }
   array_delete(&self->list);
   array_delete(&self->free_id_stack);
@@ -472,12 +480,22 @@ static void capture_list_pool_delete(CaptureListPool *self) {
 
 static const CaptureList *capture_list_pool_get(const CaptureListPool *self, uint32_t id) {
   if (id >= self->list.size) return &self->empty_list;
+  return &array_get(&self->list, id)->captures;
+}
+
+static CaptureListEntry *capture_list_pool_get_entry(CaptureListPool *self, uint32_t id) {
+  ts_assert(id < self->list.size);
   return array_get(&self->list, id);
 }
 
-static CaptureList *capture_list_pool_get_mut(CaptureListPool *self, uint32_t id) {
-  ts_assert(id < self->list.size);
-  return array_get(&self->list, id);
+static void capture_list_pool_retain(CaptureListPool *self, uint32_t id, uint32_t capture_count) {
+  if (id >= self->list.size) return;
+  CaptureListEntry *entry = array_get(&self->list, id);
+  ts_assert(entry->ref_count > 0);
+  if (entry->ref_count == 1) {
+    entry->captures.size = capture_count;
+  }
+  entry->ref_count++;
 }
 
 static bool capture_list_pool_is_empty(const CaptureListPool *self) {
@@ -490,7 +508,9 @@ static uint32_t capture_list_pool_acquire(CaptureListPool *self) {
   // First see if any already allocated capture list is currently unused.
   if (self->free_id_stack.size > 0) {
     uint32_t id = array_pop(&self->free_id_stack);
-    array_clear(array_get(&self->list, id));
+    CaptureListEntry *entry = array_get(&self->list, id);
+    array_clear(&entry->captures);
+    entry->ref_count = 1;
     return id;
   }
 
@@ -500,18 +520,23 @@ static uint32_t capture_list_pool_acquire(CaptureListPool *self) {
   if (i >= self->max_capture_list_count) {
     return CAPTURE_LIST_NONE;
   }
-  CaptureList list;
-  array_init(&list);
-  array_push(&self->list, list);
+  CaptureListEntry entry = {
+    .captures = array_new(),
+    .ref_count = 1,
+  };
+  array_push(&self->list, entry);
   return i;
 }
 
 static void capture_list_pool_release(CaptureListPool *self, uint32_t id) {
   if (id >= self->list.size) return;
-  CaptureList *list = array_get(&self->list, id);
-  if (list->size == UINT32_MAX) return; // Guard against releasing a list twice
-  list->size = UINT32_MAX;
-  array_push(&self->free_id_stack, id);
+  CaptureListEntry *entry = array_get(&self->list, id);
+  if (entry->ref_count == 0) return;
+  entry->ref_count--;
+  if (entry->ref_count == 0) {
+    array_clear(&entry->captures);
+    array_push(&self->free_id_stack, id);
+  }
 }
 
 /********************
@@ -538,10 +563,10 @@ static inline bool finished_state_precedes(
   const QueryState *b,
   const CaptureListPool *pool
 ) {
+  if (a->consumed_capture_count >= a->capture_count) return false;
+  if (b->consumed_capture_count >= b->capture_count) return true;
   const CaptureList *a_caps = capture_list_pool_get(pool, a->capture_list_id);
   const CaptureList *b_caps = capture_list_pool_get(pool, b->capture_list_id);
-  if (a->consumed_capture_count >= a_caps->size) return false;
-  if (b->consumed_capture_count >= b_caps->size) return true;
   uint32_t a_byte = ts_node_start_byte(a_caps->contents[a->consumed_capture_count].node);
   uint32_t b_byte = ts_node_start_byte(b_caps->contents[b->consumed_capture_count].node);
   if (a_byte != b_byte) return a_byte < b_byte;
@@ -3620,23 +3645,24 @@ static bool ts_query_cursor__first_in_progress_capture(
   uint32_t *state_index,
   uint32_t *byte_offset,
   uint32_t *pattern_index,
-  bool *is_definite
+  bool *is_definite,
+  uint32_t state_index_to_skip
 ) {
   bool result = false;
   *state_index = UINT32_MAX;
   *byte_offset = UINT32_MAX;
   *pattern_index = UINT32_MAX;
   for (uint32_t i = 0; i < self->states.size; i++) {
+    if (i == state_index_to_skip) continue;
     QueryState *state = array_get(&self->states, i);
-    if (state->dead) continue;
+    if (state->dead || state->consumed_capture_count >= state->capture_count) {
+      continue;
+    }
 
     const CaptureList *captures = capture_list_pool_get(
       &self->capture_list_pool,
       state->capture_list_id
     );
-    if (state->consumed_capture_count >= captures->size) {
-      continue;
-    }
 
     TSNode node = array_get(captures, state->consumed_capture_count)->node;
     if (
@@ -3688,6 +3714,40 @@ int32_t ts_query_cursor__compare_nodes(TSNode left, TSNode right) {
   return 0;
 }
 
+// Advance `*index` in a sorted capture list to the first capture starting at or after
+// `min_start_byte`, returning false if fewer than `needed` captures would remain.
+static inline bool ts_query_cursor__advance_capture_index(
+  const CaptureList *captures,
+  uint32_t size,
+  uint32_t *index,
+  uint32_t needed,
+  uint32_t min_start_byte
+) {
+  uint32_t i = *index;
+  if (size - i < needed) return false;
+  if (ts_node_start_byte(array_get(captures, i)->node) >= min_start_byte) return true;
+
+  uint32_t max_i = size - needed;
+  if (ts_node_start_byte(array_get(captures, max_i)->node) < min_start_byte) return false;
+  if (ts_node_start_byte(array_get(captures, max_i - 1)->node) < min_start_byte) {
+    *index = max_i;
+    return true;
+  }
+
+  uint32_t lo = i + 1;
+  uint32_t hi = max_i - 1;
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo) / 2;
+    if (ts_node_start_byte(array_get(captures, mid)->node) < min_start_byte) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  *index = lo;
+  return true;
+}
+
 // Determine if either state contains a superset of the other state's captures.
 void ts_query_cursor__compare_captures(
   TSQueryCursor *self,
@@ -3696,6 +3756,12 @@ void ts_query_cursor__compare_captures(
   bool *left_contains_right,
   bool *right_contains_left
 ) {
+  uint32_t left_size = left_state->capture_count;
+  uint32_t right_size = right_state->capture_count;
+  *left_contains_right = left_size >= right_size;
+  *right_contains_left = right_size >= left_size;
+  if (left_state->capture_list_id == right_state->capture_list_id) return;
+
   const CaptureList *left_captures = capture_list_pool_get(
     &self->capture_list_pool,
     left_state->capture_list_id
@@ -3704,46 +3770,58 @@ void ts_query_cursor__compare_captures(
     &self->capture_list_pool,
     right_state->capture_list_id
   );
-  *left_contains_right = true;
-  *right_contains_left = true;
   uint32_t i = 0, j = 0;
-  for (;;) {
-    if (i < left_captures->size) {
-      if (j < right_captures->size) {
-        TSQueryCapture *left = array_get(left_captures, i);
-        TSQueryCapture *right = array_get(right_captures, j);
-        if (left->node.id == right->node.id && left->index == right->index) {
-          i++;
-          j++;
-        } else {
-          switch (ts_query_cursor__compare_nodes(left->node, right->node)) {
-            case -1:
-              *right_contains_left = false;
-              i++;
-              break;
-            case 1:
-              *left_contains_right = false;
-              j++;
-              break;
-            default:
-              *right_contains_left = false;
-              *left_contains_right = false;
-              i++;
-              j++;
-              break;
-          }
-        }
-      } else {
+  while (i < left_size && j < right_size) {
+    TSQueryCapture *left = array_get(left_captures, i);
+    TSQueryCapture *right = array_get(right_captures, j);
+    if (left->node.id == right->node.id && left->index == right->index) {
+      i++;
+      j++;
+      continue;
+    }
+    switch (ts_query_cursor__compare_nodes(left->node, right->node)) {
+      case -1:
         *right_contains_left = false;
+        i++;
+        if (
+          !*left_contains_right ||
+          !ts_query_cursor__advance_capture_index(
+            left_captures,
+            left_size,
+            &i,
+            right_size - j,
+            ts_node_start_byte(right->node)
+          )
+        ) {
+          *left_contains_right = false;
+          return;
+        }
         break;
-      }
-    } else {
-      if (j < right_captures->size) {
+      case 1:
         *left_contains_right = false;
-      }
-      break;
+        j++;
+        if (
+          !*right_contains_left ||
+          !ts_query_cursor__advance_capture_index(
+            right_captures,
+            right_size,
+            &j,
+            left_size - i,
+            ts_node_start_byte(left->node)
+          )
+        ) {
+          *right_contains_left = false;
+          return;
+        }
+        break;
+      default:
+        *right_contains_left = false;
+        *left_contains_right = false;
+        return;
     }
   }
+  if (i < left_size) *right_contains_left = false;
+  if (j < right_size) *left_contains_right = false;
 }
 
 // Order two in-progress states for the longest-match dedup pass. Within a
@@ -3757,10 +3835,10 @@ static bool ts_query_cursor__state_precedes(
 ) {
   if (a->start_depth != b->start_depth) return a->start_depth < b->start_depth;
   if (a->pattern_index != b->pattern_index) return a->pattern_index < b->pattern_index;
+  if ((a->capture_count == 0) != (b->capture_count == 0)) return a->capture_count == 0;
+  if (a->capture_count == 0 || a->capture_list_id == b->capture_list_id) return false;
   const CaptureList *a_caps = capture_list_pool_get(&self->capture_list_pool, a->capture_list_id);
   const CaptureList *b_caps = capture_list_pool_get(&self->capture_list_pool, b->capture_list_id);
-  if ((a_caps->size == 0) != (b_caps->size == 0)) return a_caps->size == 0;
-  if (a_caps->size == 0) return false;
   return
     ts_node_start_byte(array_get(a_caps, 0)->node) <
     ts_node_start_byte(array_get(b_caps, 0)->node);
@@ -3836,11 +3914,12 @@ static void ts_query_cursor__add_state(
   array_insert(&self->states, index, ((QueryState) {
     .id = UINT32_MAX,
     .capture_list_id = CAPTURE_LIST_NONE,
+    .capture_count = 0,
+    .consumed_capture_count = 0,
     .heap_insert_order = UINT32_MAX,
     .step_index = pattern->step_index,
     .pattern_index = pattern->pattern_index,
     .start_depth = start_depth,
-    .consumed_capture_count = 0,
     .seeking_immediate_match = true,
     .has_in_progress_alternatives = false,
     .needs_parent = step->depth == 1,
@@ -3849,54 +3928,100 @@ static void ts_query_cursor__add_state(
   }));
 }
 
-// Acquire a capture list for this state. If there are no capture lists left in the
-// pool, this will steal the capture list from another existing state, and mark that
-// other state as 'dead'.
-static CaptureList *ts_query_cursor__prepare_to_capture(
+// Acquire an unused capture list from the pool. If the pool is at capacity,
+// repeatedly abandon the earliest in-progress state until a list becomes free
+// (or until `shared_list_id` drops to a single owner).
+static uint32_t ts_query_cursor__acquire_or_steal_capture_list(
   TSQueryCursor *self,
-  QueryState *state,
-  uint32_t state_index_to_preserve
+  uint32_t state_index_to_preserve,
+  uint32_t shared_list_id
 ) {
-  if (state->capture_list_id == CAPTURE_LIST_NONE) {
-    state->capture_list_id = capture_list_pool_acquire(&self->capture_list_pool);
+  for (;;) {
+    uint32_t id = capture_list_pool_acquire(&self->capture_list_pool);
+    if (id != CAPTURE_LIST_NONE) return id;
 
-    // If there are no capture lists left in the pool, then terminate whichever
-    // state has captured the earliest node in the document, and steal its
-    // capture list.
-    if (state->capture_list_id == CAPTURE_LIST_NONE) {
-      self->did_exceed_match_limit = true;
-      uint32_t state_index, byte_offset, pattern_index;
-      if (
-        ts_query_cursor__first_in_progress_capture(
-          self,
-          &state_index,
-          &byte_offset,
-          &pattern_index,
-          NULL
-        ) &&
-        state_index != state_index_to_preserve
-      ) {
-        LOG(
-          "  abandon state. index:%u, pattern:%u, offset:%u.\n",
-          state_index, pattern_index, byte_offset
-        );
-        QueryState *other_state = array_get(&self->states, state_index);
-        state->capture_list_id = other_state->capture_list_id;
-        other_state->capture_list_id = CAPTURE_LIST_NONE;
-        other_state->dead = true;
-        CaptureList *list = capture_list_pool_get_mut(
-          &self->capture_list_pool,
-          state->capture_list_id
-        );
-        array_clear(list);
-        return list;
-      } else {
-        LOG("  ran out of capture lists");
-        return NULL;
-      }
+    self->did_exceed_match_limit = true;
+    uint32_t state_index, byte_offset, pattern_index;
+    if (
+      !ts_query_cursor__first_in_progress_capture(
+        self,
+        &state_index,
+        &byte_offset,
+        &pattern_index,
+        NULL,
+        state_index_to_preserve
+      )
+    ) {
+      LOG("  ran out of capture lists");
+      return CAPTURE_LIST_NONE;
+    }
+
+    LOG(
+      "  abandon state. index:%u, pattern:%u, offset:%u.\n",
+      state_index, pattern_index, byte_offset
+    );
+    QueryState *other_state = array_get(&self->states, state_index);
+    uint32_t victim_id = other_state->capture_list_id;
+    other_state->capture_list_id = CAPTURE_LIST_NONE;
+    other_state->capture_count = 0;
+    other_state->dead = true;
+    capture_list_pool_release(&self->capture_list_pool, victim_id);
+
+    if (
+      shared_list_id != CAPTURE_LIST_NONE &&
+      capture_list_pool_get_entry(&self->capture_list_pool, shared_list_id)->ref_count == 1
+    ) {
+      return shared_list_id;
     }
   }
-  return capture_list_pool_get_mut(&self->capture_list_pool, state->capture_list_id);
+}
+
+// Ensure `state` owns an appendable tail in `CaptureListPool`. If `state` is the
+// sole owner or already sits at the physical tail of a shared list, it appends in
+// place; otherwise it detaches onto a new list with a copy of its prefix.
+static CaptureList *ts_query_cursor__prepare_to_capture(
+  TSQueryCursor *self,
+  QueryState *state
+) {
+  uint32_t state_index = (uint32_t)(state - self->states.contents);
+  if (state->capture_list_id == CAPTURE_LIST_NONE) {
+    state->capture_list_id = ts_query_cursor__acquire_or_steal_capture_list(
+      self,
+      state_index,
+      CAPTURE_LIST_NONE
+    );
+    if (state->capture_list_id == CAPTURE_LIST_NONE) return NULL;
+    return &capture_list_pool_get_entry(&self->capture_list_pool, state->capture_list_id)->captures;
+  }
+
+  uint32_t old_id = state->capture_list_id;
+  CaptureListEntry *entry = capture_list_pool_get_entry(&self->capture_list_pool, old_id);
+  if (entry->ref_count == 1) {
+    entry->captures.size = state->capture_count;
+    return &entry->captures;
+  }
+  if (state->capture_count == entry->captures.size) {
+    return &entry->captures;
+  }
+
+  uint32_t new_id = ts_query_cursor__acquire_or_steal_capture_list(
+    self,
+    state_index,
+    old_id
+  );
+  if (new_id == CAPTURE_LIST_NONE) return NULL;
+  if (new_id == old_id) {
+    entry = capture_list_pool_get_entry(&self->capture_list_pool, old_id);
+    entry->captures.size = state->capture_count;
+    return &entry->captures;
+  }
+
+  CaptureList *new_captures = &capture_list_pool_get_entry(&self->capture_list_pool, new_id)->captures;
+  const CaptureList *old_captures = capture_list_pool_get(&self->capture_list_pool, old_id);
+  array_extend(new_captures, state->capture_count, old_captures->contents);
+  capture_list_pool_release(&self->capture_list_pool, old_id);
+  state->capture_list_id = new_id;
+  return new_captures;
 }
 
 static void ts_query_cursor__capture(
@@ -3906,8 +4031,11 @@ static void ts_query_cursor__capture(
   TSNode node
 ) {
   if (state->dead) return;
-  CaptureList *capture_list = ts_query_cursor__prepare_to_capture(self, state, UINT32_MAX);
+  CaptureList *capture_list = ts_query_cursor__prepare_to_capture(self, state);
   if (!capture_list) {
+    capture_list_pool_release(&self->capture_list_pool, state->capture_list_id);
+    state->capture_list_id = CAPTURE_LIST_NONE;
+    state->capture_count = 0;
     state->dead = true;
     return;
   }
@@ -3916,19 +4044,20 @@ static void ts_query_cursor__capture(
     uint16_t capture_id = step->capture_ids[j];
     if (step->capture_ids[j] == NONE) break;
     array_push(capture_list, ((TSQueryCapture) { node, capture_id }));
+    state->capture_count++;
     LOG(
       "  capture node. type:%s, pattern:%u, capture_id:%u, capture_count:%u\n",
       ts_node_type(node),
       state->pattern_index,
       capture_id,
-      capture_list->size
+      state->capture_count
     );
   }
 }
 
 // Duplicate the given state and insert the newly-created state immediately after
-// the given state in the `states` array. Ensures that the given state reference is
-// still valid, even if the states array is reallocated.
+// the given state in the `states` array. Both states share the same prefix of
+// captures until a second branch diverges from the tail.
 static QueryState *ts_query_cursor__copy_state(
   TSQueryCursor *self,
   QueryState **state_ref
@@ -3936,17 +4065,12 @@ static QueryState *ts_query_cursor__copy_state(
   const QueryState *state = *state_ref;
   uint32_t state_index = (uint32_t)(state - self->states.contents);
   QueryState copy = *state;
-  copy.capture_list_id = CAPTURE_LIST_NONE;
-
-  // If the state has captures, copy its capture list.
-  if (state->capture_list_id != CAPTURE_LIST_NONE) {
-    CaptureList *new_captures = ts_query_cursor__prepare_to_capture(self, &copy, state_index);
-    if (!new_captures) return NULL;
-    const CaptureList *old_captures = capture_list_pool_get(
+  if (copy.capture_list_id != CAPTURE_LIST_NONE) {
+    capture_list_pool_retain(
       &self->capture_list_pool,
-      state->capture_list_id
+      copy.capture_list_id,
+      copy.capture_count
     );
-    array_push_all(new_captures, old_captures);
   }
 
   array_insert(&self->states, state_index + 1, copy);
@@ -4399,6 +4523,7 @@ static inline bool ts_query_cursor__advance(
           }
 
           if (state->dead) {
+            capture_list_pool_release(&self->capture_list_pool, state->capture_list_id);
             array_erase(&self->states, j);
             j--;
             continue;
@@ -4477,7 +4602,7 @@ static inline bool ts_query_cursor__advance(
                   copy->step_index,
                   next_step->alternative_index,
                   next_step->is_pass_through,
-                  capture_list_pool_get(&self->capture_list_pool, copy->capture_list_id)->size
+                  copy->capture_count
                 );
                 end_index++;
                 copy_count++;
@@ -4523,6 +4648,7 @@ static inline bool ts_query_cursor__advance(
         for (uint32_t j = 0; j < self->states.size; j++) {
           QueryState *state = array_get(&self->states, j);
           if (state->dead) {
+            capture_list_pool_release(&self->capture_list_pool, state->capture_list_id);
             array_erase(&self->states, j);
             j--;
             continue;
@@ -4553,17 +4679,21 @@ static inline bool ts_query_cursor__advance(
             // it in the group) is disjoint from `state`: neither can be a capture-subset of
             // the other, so there is nothing to drop and no longest-match alternative to
             // record. Stop scanning `state` against the rest of the group.
-            const CaptureList *state_captures =
-              capture_list_pool_get(&self->capture_list_pool, state->capture_list_id);
-            const CaptureList *other_captures =
-              capture_list_pool_get(&self->capture_list_pool, other_state->capture_list_id);
             if (
-              state_captures->size > 0 &&
-              other_captures->size > 0 &&
-              ts_node_start_byte(array_get(other_captures, 0)->node) >=
-                ts_node_end_byte(array_get(state_captures, state_captures->size - 1)->node)
+              state->capture_count > 0 &&
+              other_state->capture_count > 0 &&
+              state->capture_list_id != other_state->capture_list_id
             ) {
-              break;
+              const CaptureList *state_captures =
+                capture_list_pool_get(&self->capture_list_pool, state->capture_list_id);
+              const CaptureList *other_captures =
+                capture_list_pool_get(&self->capture_list_pool, other_state->capture_list_id);
+              if (
+                ts_node_start_byte(array_get(other_captures, 0)->node) >=
+                  ts_node_end_byte(array_get(state_captures, state->capture_count - 1)->node)
+              ) {
+                break;
+              }
             }
 
             bool left_contains_right, right_contains_left;
@@ -4619,7 +4749,7 @@ static inline bool ts_query_cursor__advance(
               state->pattern_index,
               state->start_depth,
               state->step_index,
-              capture_list_pool_get(&self->capture_list_pool, state->capture_list_id)->size
+              state->capture_count
             );
             QueryStep *next_step = array_get(&self->query->steps, state->step_index);
             if (next_step->depth == PATTERN_DONE_MARKER) {
@@ -4689,7 +4819,9 @@ bool ts_query_cursor_next_match(
     state->capture_list_id
   );
   match->captures = captures->contents;
-  match->capture_count = captures->size;
+  match->capture_count = state->capture_count > UINT16_MAX
+    ? UINT16_MAX
+    : (uint16_t)state->capture_count;
   capture_list_pool_release(&self->capture_list_pool, state->capture_list_id);
   if (self->finished_states_heap_size > 0) {
     finished_state_erase(&self->finished_states, state_index, &self->capture_list_pool);
@@ -4762,7 +4894,8 @@ bool ts_query_cursor_next_capture(
       &first_unfinished_state_index,
       &first_unfinished_capture_byte,
       &first_unfinished_pattern_index,
-      &first_unfinished_state_is_definite
+      &first_unfinished_state_is_definite,
+      UINT32_MAX
     );
 
     // Then find the earliest capture in a finished match. The finished_states
@@ -4779,7 +4912,7 @@ bool ts_query_cursor_next_capture(
       );
 
       // Remove states whose captures are all consumed.
-      if (state->consumed_capture_count >= captures->size) {
+      if (state->consumed_capture_count >= state->capture_count) {
         capture_list_pool_release(
           &self->capture_list_pool,
           state->capture_list_id
@@ -4843,9 +4976,13 @@ bool ts_query_cursor_next_capture(
         &self->capture_list_pool,
         state->capture_list_id
       );
-      match->captures = captures->contents;
-      match->capture_count = captures->size;
-      *capture_index = state->consumed_capture_count;
+      uint32_t offset = state->consumed_capture_count >= UINT16_MAX
+        ? state->consumed_capture_count - (UINT16_MAX - 1)
+        : 0;
+      uint32_t remaining = state->capture_count - offset;
+      match->captures = captures->contents + offset;
+      match->capture_count = remaining > UINT16_MAX ? UINT16_MAX : (uint16_t)remaining;
+      *capture_index = state->consumed_capture_count - offset;
       state->consumed_capture_count++;
       // If this state is in the finished_states heap, its sort key has changed
       // (next capture is now later in the document). Restore heap order.

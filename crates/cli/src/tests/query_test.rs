@@ -6920,3 +6920,32 @@ fn test_last_child_anchor_looks_past_hidden_node() {
         assert_query_matches(&language, &query, source, &[(0, vec![("last", "int y;")])]);
     });
 }
+
+#[test]
+fn test_query_captures_with_more_than_4096_quantified_siblings() {
+    allocations::record(|| {
+        let language = get_language("c");
+        let query = Query::new(&language, "((comment)+ @c)").unwrap();
+        let mut parser = Parser::new();
+        parser.set_language(&language).unwrap();
+        let mut cursor = QueryCursor::new();
+
+        for count in [4_200usize, 70_000usize] {
+            let source = "// c\n".repeat(count);
+            let tree = parser.parse(&source, None).unwrap();
+
+            let mut captures = cursor.captures(&query, tree.root_node(), source.as_bytes());
+            let mut observed = 0usize;
+            while let Some((m, capture_index)) = captures.next() {
+                assert_eq!(m.captures()[*capture_index].node.start_byte(), observed * 5);
+                observed += 1;
+            }
+            assert_eq!(observed, count);
+
+            let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+            let m = matches.next().expect("expected single longest match");
+            assert_eq!(m.captures().len(), count.min(u16::MAX as usize));
+            assert!(matches.next().is_none());
+        }
+    });
+}
